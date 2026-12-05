@@ -111,7 +111,7 @@ Sessions are held in memory and are intentionally invalidated when ComfyUI resta
 │   ├── __init__.py         # Idempotent ComfyUI integration
 │   ├── auth.py             # Credentials, rate limits, and sessions
 │   └── routes.py           # HTTP gate, login, session, and logout routes
-├── docs/                  # Interface previews
+├── docs/                  # Interface previews and validation report
 ├── web/
 │   ├── login.html          # Accessible login markup
 │   ├── login.css           # Liquid Glass visual system
@@ -134,6 +134,19 @@ node --input-type=module --check < web/aegio.js
 node --check web/login.js
 node --check web/theme.js
 ```
+
+To validate against a running ComfyUI instance with Aegio installed:
+
+```bash
+COMFYUI_TEST_USERNAME='your-username' \
+COMFYUI_TEST_PASSWORD='your-password' \
+python tests/comfyui_smoke.py --url http://127.0.0.1:8188
+```
+
+The smoke test checks login, Cookie attributes, API protection, WebSocket access,
+client-extension discovery, a real workflow execution, and logout. See
+[the real ComfyUI validation report](docs/VALIDATION.md) for the tested environment
+and results.
 
 ## Security notes
 
