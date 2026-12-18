@@ -20,5 +20,15 @@ The latest released version receives security fixes.
 - Set `COMFYUI_AEGIO_SECURE_COOKIE=true` when TLS terminates at a reverse proxy.
 - Keep `COMFYUI_AEGIO_TRUST_PROXY` disabled unless your proxy sanitizes
   `X-Forwarded-For`.
+- Leave `COMFYUI_AEGIO_REQUIRE_AUTH=true` (the default) to block requests when
+  credentials are missing. This cannot protect against the plugin failing to load; enforce an
+  independent network or proxy boundary and monitor `/aegio/health`.
+- Set the public HTTPS origin in `COMFYUI_AEGIO_ALLOWED_ORIGINS` when TLS is
+  terminated by a proxy. See the README for a proxy example.
+- Sessions have no server-side expiry by default. Set
+  `COMFYUI_AEGIO_SESSION_DAYS` to a positive number if expiry is required.
+  A stolen cookie remains usable until logout, restart, eviction, or expiry.
+- Sessions and login throttling are per process; apply a separate global limiter
+  and avoid unsynchronized multi-process deployments.
 - Use a strong, unique password and rotate it if exposed.
 - Restart ComfyUI after changing credentials or security settings.

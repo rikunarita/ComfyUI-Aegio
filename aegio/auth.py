@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import os
 import secrets
 import time
@@ -22,7 +23,12 @@ def _env_bool(name: str, default: bool = False, environ: Mapping[str, str] | Non
     value = env.get(name)
     if value is None:
         return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    value = value.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 def _env_int(
@@ -43,7 +49,8 @@ def _env_int(
 class Config:
     username: str | None
     password: str | None
-    session_days: int = 7
+    session_days: int = 0
+    require_auth: bool = True
     secure_cookie: bool = False
     trust_proxy: bool = False
     allowed_origins: frozenset[str] = frozenset()
@@ -67,7 +74,8 @@ def get_config(environ: Mapping[str, str] | None = None) -> Config:
     return Config(
         username=env.get("COMFYUI_USERNAME") or None,
         password=env.get("COMFYUI_PASSWORD") or None,
-        session_days=_env_int("COMFYUI_AEGIO_SESSION_DAYS", 7, 1, 365, env),
+        session_days=_env_int("COMFYUI_AEGIO_SESSION_DAYS", 0, 0, 365, env),
+        require_auth=_env_bool("COMFYUI_AEGIO_REQUIRE_AUTH", default=True, environ=env),
         secure_cookie=_env_bool("COMFYUI_AEGIO_SECURE_COOKIE", environ=env),
         trust_proxy=_env_bool("COMFYUI_AEGIO_TRUST_PROXY", environ=env),
         allowed_origins=origins,
@@ -88,7 +96,7 @@ def _constant_time_equal(left: str, right: str) -> bool:
 class AuthService:
     def __init__(self, config: Config):
         self.config = config
-        self._sessions: OrderedDict[str, float] = OrderedDict()
+        self._sessions: OrderedDict[str, float | None] = OrderedDict()
         self._attempts: dict[str, list[float]] = {}
 
     @property
@@ -112,7 +120,7 @@ class AuthService:
             self._attempts.pop(key, None)
 
         if len(attempts) >= self.config.rate_limit_attempts:
-            retry_after = max(1, int(cutoff + self.config.rate_limit_window - now) + 1)
+            retry_after = max(1, math.ceil(attempts[0] + self.config.rate_limit_window - now))
             return True, retry_after
         return False, 0
 
@@ -132,8 +140,11 @@ class AuthService:
         if not self.configured:
             return False
         assert self.config.username is not None and self.config.password is not None
-        username_ok = _constant_time_equal(username, self.config.username)
-        password_ok = _constant_time_equal(password, self.config.password)
+        try:
+            username_ok = _constant_time_equal(username, self.config.username)
+            password_ok = _constant_time_equal(password, self.config.password)
+        except UnicodeEncodeError:
+            return False
         return username_ok & password_ok
 
     def issue_session(self, now: float | None = None) -> str:
@@ -142,19 +153,23 @@ class AuthService:
         while len(self._sessions) >= self.config.max_sessions:
             self._sessions.popitem(last=False)
         token = secrets.token_urlsafe(32)
-        self._sessions[_digest(token)] = now + self.config.session_days * 86400
+        self._sessions[_digest(token)] = (
+            now + self.config.session_days * 86400 if self.config.session_days else None
+        )
         return token
 
-    def is_valid_session(self, token: str | None) -> bool:
+    def is_valid_session(self, token: str | None, *, touch: bool = True) -> bool:
         if not token:
             return False
-        expiry = self._sessions.get(_digest(token))
-        if expiry is None:
+        key = _digest(token)
+        if key not in self._sessions:
             return False
-        if expiry <= time.time():
+        expiry = self._sessions[key]
+        if expiry is not None and expiry <= time.time():
             self._sessions.pop(_digest(token), None)
             return False
-        self._sessions.move_to_end(_digest(token))
+        if touch:
+            self._sessions.move_to_end(key)
         return True
 
     def revoke_session(self, token: str | None) -> None:
@@ -162,6 +177,6 @@ class AuthService:
             self._sessions.pop(_digest(token), None)
 
     def _prune_sessions(self, now: float) -> None:
-        expired = [key for key, expiry in self._sessions.items() if expiry <= now]
+        expired = [key for key, expiry in self._sessions.items() if expiry is not None and expiry <= now]
         for key in expired:
             self._sessions.pop(key, None)
