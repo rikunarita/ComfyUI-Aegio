@@ -56,6 +56,8 @@ jobs:
 
   comfyui-smoke:
     # Runs on every PR and main push, in parallel with lightweight checks.
+    # kornia-rs does not yet publish Python 3.15 wheels; use 3.14 to avoid
+    # a slow native toolchain build while the unit matrix still tests 3.15.
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -64,7 +66,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15'
+          python-version: '3.14'
           cache: pip
           cache-dependency-path: |
             requirements.txt
