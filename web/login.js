@@ -76,7 +76,7 @@
       } else if (response.status === 503) {
         showError("Login is not configured.");
       } else if (response.status === 403) {
-        showError("This request could not be verified.");
+        showError("This request could not be verified. Check your proxy or allowed origins.");
       } else if (response.status === 401) {
         showError("Invalid username or password.");
       } else {
