@@ -64,9 +64,12 @@ function mountSignOut() {
   button.addEventListener("click", async () => {
     button.disabled = true;
     try {
-      await fetch("/aegio/logout", { method: "POST", credentials: "same-origin" });
-    } finally {
+      const response = await fetch("/aegio/logout", { method: "POST", credentials: "same-origin" });
+      if (!response.ok) throw new Error("Sign out failed");
       window.location.assign("/aegio/login");
+    } catch (_) {
+      button.disabled = false;
+      window.alert("Could not sign out. Please check your connection and try again.");
     }
   });
   shadow.append(style, button);
@@ -79,9 +82,16 @@ function watchForExpiredSession() {
   window.__aegioFetchInstalled = true;
   window.fetch = async (...args) => {
     const response = await nativeFetch(...args);
-    const url = typeof args[0] === "string" ? args[0] : args[0] instanceof URL ? args[0].href : args[0]?.url || "";
-    if (response.status === 401 && window.location.pathname !== "/aegio/login" && !url.startsWith("/aegio/")) {
-      window.location.assign("/aegio/login");
+    const rawUrl = typeof args[0] === "string" || args[0] instanceof URL ? args[0] : args[0]?.url;
+    let url;
+    try { url = new URL(rawUrl, window.location.href); } catch (_) { return response; }
+    if (response.status === 401 && url.origin === window.location.origin &&
+        !url.pathname.startsWith("/aegio/") && window.location.pathname !== "/aegio/login") {
+      try {
+        const check = await nativeFetch("/aegio/session", { credentials: "same-origin", cache: "no-store" });
+        const session = check.ok ? await check.json() : null;
+        if (session?.configured && !session.authenticated) window.location.assign("/aegio/login");
+      } catch (_) { /* Do not redirect on a network failure. */ }
     }
     return response;
   };
@@ -91,7 +101,13 @@ app.registerExtension({
   name: "ComfyUI.Aegio",
   setup() {
     watchForExpiredSession();
-    if (document.body) mountSignOut();
-    else requestAnimationFrame(mountSignOut);
+    fetch("/aegio/session", { credentials: "same-origin", cache: "no-store" })
+      .then((response) => response.ok ? response.json() : null)
+      .then((session) => {
+        if (!session?.configured) return;
+        if (document.body) mountSignOut();
+        else requestAnimationFrame(mountSignOut);
+      })
+      .catch(() => {});
   },
 });

@@ -34,7 +34,7 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/rikunarita/ComfyUI-Aegio.git
 ```
 
-Restart ComfyUI after setting the credentials.
+Return to the `ComfyUI` directory and restart ComfyUI after setting the credentials.
 
 ## Configure
 
@@ -62,16 +62,19 @@ environment:
   COMFYUI_PASSWORD: your-password
 ```
 
-If either variable is missing, Aegio logs a startup warning and leaves ComfyUI accessible. This prevents a misconfigured optional security add-on from locking you out.
+If either variable is missing, Aegio blocks requests by default. To retain the old
+fail-open behavior for a trusted local installation, explicitly set
+`COMFYUI_AEGIO_REQUIRE_AUTH=false`. This is a change from earlier releases.
 
 ## Optional settings
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `COMFYUI_AEGIO_SESSION_DAYS` | `7` | Browser cookie and server session lifetime, from 1 to 365 days |
+| `COMFYUI_AEGIO_SESSION_DAYS` | `0` | Server session lifetime in days: `0` disables expiry (default); `1`–`365` enable it |
+| `COMFYUI_AEGIO_REQUIRE_AUTH` | `true` | Block requests if either credential is missing; `false` explicitly opts out |
 | `COMFYUI_AEGIO_SECURE_COOKIE` | `false` | Force the cookie to be sent only over HTTPS |
 | `COMFYUI_AEGIO_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for rate limiting; enable only behind a trusted proxy |
-| `COMFYUI_AEGIO_ALLOWED_ORIGINS` | empty | Comma-separated additional allowed login origins |
+| `COMFYUI_AEGIO_ALLOWED_ORIGINS` | empty | Comma-separated public origins allowed for login, unsafe requests and WebSockets |
 | `COMFYUI_AEGIO_RATE_LIMIT` | `8` | Maximum login attempts per client within the rate window |
 | `COMFYUI_AEGIO_RATE_WINDOW` | `300` | Rate-limit window in seconds |
 | `COMFYUI_AEGIO_MAX_SESSIONS` | `4096` | Maximum active in-memory sessions |
@@ -84,13 +87,40 @@ Aegio automatically marks cookies secure when the request itself is HTTPS. If TL
 export COMFYUI_AEGIO_SECURE_COOKIE=true
 ```
 
-If the proxy rewrites the public origin, add it explicitly:
+When TLS terminates at a proxy, the backend sees HTTP rather than the public HTTPS
+origin. Add the **exact public origin**, including a non-default port, explicitly:
 
 ```bash
 export COMFYUI_AEGIO_ALLOWED_ORIGINS='https://comfy.example.com'
 ```
 
-Enable `COMFYUI_AEGIO_TRUST_PROXY` only when your proxy overwrites `X-Forwarded-For`. Otherwise clients could spoof their rate-limit identity.
+Enable `COMFYUI_AEGIO_TRUST_PROXY` only when your proxy overwrites `X-Forwarded-For`
+and clients cannot access the backend directly. Otherwise clients can spoof their
+rate-limit identity. Bind ComfyUI to loopback when the proxy shares its host, or
+use firewall rules to restrict backend access to the proxy. For example, within an
+already configured Nginx TLS server on the same host:
+
+```nginx
+# In the http block:
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+# In the HTTPS server block:
+location / {
+    proxy_pass http://127.0.0.1:8188;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr; # overwrite, do not append
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+}
+```
+
+Set `COMFYUI_AEGIO_SECURE_COOKIE=true`, `COMFYUI_AEGIO_REQUIRE_AUTH=true`, and
+`COMFYUI_AEGIO_ALLOWED_ORIGINS` to the public HTTPS origin. Only enable proxy
+trust when `$remote_addr` is the actual client; deployments with another proxy
+in front must securely configure real-client IP handling first. Do not allow
+untrusted users to control DNS, Host headers, proxy configuration, or the origin
+allowlist. The allowlist does not override a browser's cross-site Fetch Metadata
+check and is not a general CORS policy.
 
 ## Behavior
 
@@ -100,7 +130,26 @@ Enable `COMFYUI_AEGIO_TRUST_PROXY` only when your proxy overwrites `X-Forwarded-
 4. Later visits skip the login screen while the session remains valid.
 5. The small sign-out control in the bottom-right corner revokes the session and clears the cookie.
 
-Sessions are held in memory and are intentionally invalidated when ComfyUI restarts. Cookie lifetime is bounded by `COMFYUI_AEGIO_SESSION_DAYS`. Credential or session-setting changes require a ComfyUI restart.
+By default server sessions have **no time-based expiry**, preserving continuous use.
+Set `COMFYUI_AEGIO_SESSION_DAYS` to a positive number to enable an absolute
+lifetime, for example `30`. Sessions still end on logout, restart, or eviction
+at the configured session limit. The default persistent cookie requests a long
+lifetime, but browsers may impose their own limits or clear it; no web application
+can guarantee indefinite browser storage. An explicitly configured lifetime also
+sets the cookie lifetime. Credential or session-setting changes require a restart.
+
+Sessions and rate limits are local to one process. Multi-process or load-balanced
+deployments need shared state or sticky routing, and per-process rate limiting is
+not a global brute-force defense. Use an additional proxy-level limiter. Existing
+WebSockets are closed on logout; expiry and eviction are checked approximately
+once per second. Non-browser API clients may omit `Origin`; do not treat this
+compatibility behavior as a substitute for network access controls.
+
+`COMFYUI_AEGIO_REQUIRE_AUTH=true` protects against missing credentials only when
+Aegio itself loads successfully. ComfyUI may continue if a custom node fails to
+load, so protect the backend independently and monitor `/aegio/health` (which
+reports `configured` and `ok`). The application expects to be served at the URL
+root; mounting behind a path prefix is not supported.
 
 ## Project layout
 
@@ -133,6 +182,7 @@ ruff check .
 node --input-type=module --check < web/aegio.js
 node --check web/login.js
 node --check web/theme.js
+node --test tests/test_web.cjs
 ```
 
 To validate against a running ComfyUI instance with Aegio installed:
@@ -143,18 +193,35 @@ COMFYUI_TEST_PASSWORD='your-password' \
 python tests/comfyui_smoke.py --url http://127.0.0.1:8188
 ```
 
-The smoke test checks login, Cookie attributes, API protection, WebSocket access,
+The smoke test checks login, Cookie attributes, API protection, WebSocket access and closure on logout,
 client-extension discovery, a real workflow execution, and logout. See
 [the real ComfyUI validation report](docs/VALIDATION.md) for the tested environment
-and results.
+and results. CI runs lightweight checks and a real, CPU-only ComfyUI workflow
+plus a headless Chromium login/logout test on every PR and push to `main`. The
+ComfyUI checkout is pinned to a release for reproducibility; integration installs
+the latest compatible dependencies, including newer frontend packages than that
+release pins. Dependency and action updates are checked weekly by Dependabot.
+
+To run the full integration locally, install `requirements-integration.txt` and
+Playwright's Chromium, install a ComfyUI checkout and its dependencies, and link
+this repository into `custom_nodes/ComfyUI-Aegio`:
+
+```bash
+python -m pip install -r requirements-integration.txt
+python -m playwright install chromium --only-shell
+python tests/run_comfyui_smoke.py /path/to/ComfyUI --browser
+```
+
+This starts a temporary ComfyUI server in CPU mode, queues a small workflow,
+and verifies both API and browser authentication. It does not test GPU execution.
 
 ## Security notes
 
 - Passwords are never sent to third parties or written to browser storage.
 - The session token is random, HTTP-only, and protected by `SameSite=Strict`.
-- Login POST requests reject cross-site browser requests.
+- Browser-origin checks protect login, state-changing requests, and WebSocket handshakes.
 - Failed attempts are throttled per client.
-- The WebSocket handshake is subject to the same authentication gate as HTTP routes.
+- WebSocket connections are authenticated and closed on logout, expiry, or eviction.
 - Aegio does not replace HTTPS, firewall rules, or secure environment management.
 - Do not commit real credentials. Rotate any credential that has been exposed.
 

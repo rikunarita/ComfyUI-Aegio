@@ -1,0 +1,2 @@
+# Browser automation for the real ComfyUI integration test.
+playwright==1.66.0

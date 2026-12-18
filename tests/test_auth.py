@@ -60,6 +60,25 @@ class AuthServiceTests(unittest.TestCase):
         self.service.clear_attempts("client")
         self.assertFalse(self.service.rate_limited("client", now=1003)[0])
 
+    def test_default_session_does_not_expire(self) -> None:
+        service = AuthService(get_config({"COMFYUI_USERNAME": "u", "COMFYUI_PASSWORD": "p"}))
+        token = service.issue_session(now=0)
+        self.assertTrue(service.is_valid_session(token))
+        self.assertEqual(service.config.session_days, 0)
+        self.assertTrue(service.config.require_auth)
+        self.assertTrue(get_config({"COMFYUI_AEGIO_REQUIRE_AUTH": "typo"}).require_auth)
+        self.assertFalse(get_config({"COMFYUI_AEGIO_REQUIRE_AUTH": "false"}).require_auth)
+
+    def test_retry_after_tracks_oldest_attempt(self) -> None:
+        service = AuthService(Config(username="u", password="p", rate_limit_attempts=1))
+        service.record_attempt("client", now=1000)
+        self.assertEqual(service.rate_limited("client", now=1001), (True, 299))
+        self.assertEqual(service.rate_limited("client", now=1299.5), (True, 1))
+        self.assertEqual(service.rate_limited("client", now=1300), (False, 0))
+
+    def test_invalid_unicode_is_rejected(self) -> None:
+        self.assertFalse(self.service.authenticate("\ud800", "secret"))
+
     def test_proxy_is_ignored_unless_trusted(self) -> None:
         self.assertEqual(self.service.client_key("127.0.0.1", "1.2.3.4"), "127.0.0.1")
         trusted = AuthService(Config(username="u", password="p", trust_proxy=True))

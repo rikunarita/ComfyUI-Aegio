@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 
-from aiohttp import ClientSession, CookieJar, WSServerHandshakeError, web
+from aiohttp import ClientSession, CookieJar, WSMsgType, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
 
 from aegio.auth import AuthService, Config
@@ -110,6 +111,13 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 401)
         await response.read()
 
+    async def test_logout_also_clears_an_expired_session(self) -> None:
+        await self.login()
+        self.service._sessions.clear()
+        async with self.client.post(self.base + "aegio/logout") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.cookies["aegio_session"]["max-age"], "0")
+
     async def test_cross_site_login_is_rejected(self) -> None:
         response = await self.post_login(headers={"Origin": "https://evil.example"})
         self.assertEqual(response.status, 403)
@@ -165,7 +173,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unconfigured_installation_fails_open(self) -> None:
         app = web.Application()
-        install_routes(app, AuthService(Config(username=None, password=None)))
+        install_routes(app, AuthService(Config(username=None, password=None, require_auth=False)))
 
         async def protected(request: web.Request) -> web.Response:
             return web.json_response({"ok": True})
@@ -183,6 +191,109 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 await login.read()
         finally:
             await server.close()
+
+    async def test_origin_checks_cover_authenticated_api_and_websocket(self) -> None:
+        await self.login()
+        for origin in ("https://evil.example", self.base.rstrip("/").replace("http:", "https:")):
+            response = await self.client.post(
+                self.base + "api/protected", headers={"Origin": origin, "Sec-Fetch-Site": "same-site"}
+            )
+            self.assertEqual(response.status, 403)
+            await response.read()
+            with self.assertRaises(WSServerHandshakeError) as caught:
+                await self.client.ws_connect(self.base + "ws", headers={"Origin": origin})
+            self.assertEqual(caught.exception.status, 403)
+        async with self.client.ws_connect(
+            self.base + "ws", headers={"Origin": self.base.rstrip("/")}
+        ) as ws:
+            self.assertEqual(await ws.receive_json(), {"ok": True})
+
+    async def test_default_cookie_and_configurable_expiry(self) -> None:
+        response = await self.post_login()
+        cookie = response.cookies["aegio_session"]
+        self.assertGreater(int(cookie["max-age"]), 365 * 86400)
+        self.assertEqual(self.service.config.session_days, 0)
+        await response.read()
+
+        service = AuthService(Config(username="u", password="p", session_days=30, secure_cookie=True))
+        app = web.Application()
+        install_routes(app, service)
+        async with TestServer(app) as server, ClientSession() as client:
+            async with client.post(server.make_url("/aegio/login"),
+                                   json={"username": "u", "password": "p"}) as result:
+                self.assertEqual(int(result.cookies["aegio_session"]["max-age"]), 30 * 86400)
+                self.assertTrue(result.cookies["aegio_session"]["secure"])
+
+    async def test_malformed_attempts_are_rate_limited(self) -> None:
+        service = AuthService(Config(username="u", password="p", rate_limit_attempts=1))
+        app = web.Application()
+        install_routes(app, service)
+        async with TestServer(app) as server, ClientSession() as client:
+            async with client.post(server.make_url("/aegio/login"), data="not json") as response:
+                self.assertEqual(response.status, 415)
+            async with client.post(server.make_url("/aegio/login"), data="not json") as response:
+                self.assertEqual(response.status, 429)
+                self.assertGreater(int(response.headers["Retry-After"]), 1)
+
+    async def test_invalid_unicode_and_oversized_login(self) -> None:
+        response = await self.client.post(
+            self.base + "aegio/login", data=b'{"username":"\\ud800","password":"x"}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(response.status, 401)
+        await response.read()
+        response = await self.client.post(
+            self.base + "aegio/login", data=b"x" * 33000,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(response.status, 413)
+        await response.read()
+
+    async def test_required_auth_blocks_unconfigured_app(self) -> None:
+        app = web.Application()
+        install_routes(app, AuthService(Config(username=None, password=None, require_auth=True)))
+        async def protected(request):
+            return web.Response(text="secret")
+
+        app.router.add_get("/protected", protected)
+        async with TestServer(app) as server, ClientSession() as client:
+            async with client.get(server.make_url("/protected")) as response:
+                self.assertEqual(response.status, 503)
+            async with client.get(server.make_url("/aegio/health")) as response:
+                self.assertFalse((await response.json())["configured"])
+
+    async def test_open_socket_is_closed_on_logout_and_expiry(self) -> None:
+        service = AuthService(Config(username="u", password="p"))
+        app = web.Application()
+        install_routes(app, service)
+
+        async def socket(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    await ws.send_str(msg.data)
+            return ws
+
+        app.router.add_get("/ws", socket)
+        async with TestServer(app) as server, ClientSession(cookie_jar=CookieJar(unsafe=True)) as client:
+            async def login():
+                async with client.post(server.make_url("/aegio/login"),
+                                       json={"username": "u", "password": "p"}) as response:
+                    self.assertEqual(response.status, 200)
+                    await response.read()
+
+            await login()
+            async with client.ws_connect(server.make_url("/ws")) as ws:
+                async with client.post(server.make_url("/aegio/logout")) as response:
+                    self.assertEqual(response.status, 200)
+                message = await asyncio.wait_for(ws.receive(), timeout=3)
+                self.assertIn(message.type, {WSMsgType.CLOSE, WSMsgType.CLOSED})
+            await login()
+            async with client.ws_connect(server.make_url("/ws")) as ws:
+                service._sessions[next(iter(service._sessions))] = 0
+                message = await asyncio.wait_for(ws.receive(), timeout=3)
+                self.assertIn(message.type, {WSMsgType.CLOSE, WSMsgType.CLOSED})
 
     async def test_security_headers_are_added(self) -> None:
         response = await self.client.get(self.base + "aegio/health")

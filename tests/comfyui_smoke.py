@@ -12,7 +12,7 @@ import asyncio
 import os
 import uuid
 
-from aiohttp import ClientSession, CookieJar, WSServerHandshakeError
+from aiohttp import ClientSession, CookieJar, WSMsgType, WSServerHandshakeError
 
 
 def require(condition: bool, message: str) -> None:
@@ -79,9 +79,22 @@ async def run(url: str, username: str, password: str) -> None:
             require(response.status == 200, "Aegio client extension asset is missing")
             await response.read()
 
-        async with client.ws_connect(f"{base}/ws") as websocket:
-            message = await asyncio.wait_for(websocket.receive_json(), timeout=10)
-            require(message.get("type") == "status", "unexpected ComfyUI WebSocket message")
+        async with client.post(
+            f"{base}/prompt", json={"prompt": {}},
+            headers={"Origin": "https://untrusted.example", "Sec-Fetch-Site": "same-site"},
+        ) as response:
+            require(response.status == 403, "cross-origin state-changing request was accepted")
+
+        try:
+            await client.ws_connect(f"{base}/ws", headers={"Origin": "https://untrusted.example"})
+        except WSServerHandshakeError as error:
+            require(error.status == 403, "cross-origin WebSocket was not forbidden")
+        else:
+            raise AssertionError("cross-origin WebSocket was accepted")
+
+        websocket = await client.ws_connect(f"{base}/ws", headers={"Origin": base})
+        message = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+        require(message.get("type") == "status", "unexpected ComfyUI WebSocket message")
 
         prompt = {
             "1": {
@@ -113,6 +126,13 @@ async def run(url: str, username: str, password: str) -> None:
             require(response.status == 200, "logout failed")
             await response.read()
 
+        async def wait_for_close():
+            async for message in websocket:
+                if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
+                    break
+            require(websocket.closed, "WebSocket remained open after logout")
+
+        await asyncio.wait_for(wait_for_close(), timeout=10)
         async with client.get(f"{base}/api/system_stats") as response:
             require(response.status == 401, "API remained accessible after logout")
             await response.read()

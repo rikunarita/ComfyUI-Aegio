@@ -30,6 +30,8 @@ def initialize() -> None:
 
     if service.configured:
         log.info("Aegio authentication is enabled")
+    elif service.config.require_auth:
+        log.error("Aegio is blocking requests because credentials are not configured")
     else:
         log.warning(
             "Aegio authentication is disabled: set COMFYUI_USERNAME and "
