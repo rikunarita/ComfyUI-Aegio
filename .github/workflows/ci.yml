@@ -77,13 +77,27 @@ jobs:
           git -C "$RUNNER_TEMP/ComfyUI" fetch --depth 1 origin 81ede5430d11d1b4020e8bf0d84fbf990896696e
           git -C "$RUNNER_TEMP/ComfyUI" checkout --detach FETCH_HEAD
           ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/ComfyUI/custom_nodes/ComfyUI-Aegio"
-      - name: Install current CPU dependencies
+      - name: Install CPU PyTorch
         run: |
-          python -m pip install --upgrade torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          if ! python -m pip install --upgrade torch torchvision --index-url https://download.pytorch.org/whl/cpu > "$RUNNER_TEMP/pip-torch.log" 2>&1; then
+            cat "$RUNNER_TEMP/pip-torch.log"
+            message=$(tail -n 30 "$RUNNER_TEMP/pip-torch.log" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
+            echo "::error title=CPU PyTorch installation failed::$message"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/pip-torch.log"
+      - name: Install ComfyUI dependencies
+        run: |
           python -m pip freeze | grep -E '^(torch|torchvision)==' > "$RUNNER_TEMP/cpu-constraints.txt"
           # Exercise current frontend packages instead of ComfyUI's older pins.
           sed -E 's/^(comfyui-frontend-package|comfyui-workflow-templates|comfyui-embedded-docs|comfy-aimdo|comfy-kitchen)==.*/\1/' "$RUNNER_TEMP/ComfyUI/requirements.txt" > "$RUNNER_TEMP/comfy-requirements.txt"
-          python -m pip install --upgrade -c "$RUNNER_TEMP/cpu-constraints.txt" -r "$RUNNER_TEMP/comfy-requirements.txt" -r requirements.txt -r requirements-integration.txt
+          if ! python -m pip install --upgrade -c "$RUNNER_TEMP/cpu-constraints.txt" -r "$RUNNER_TEMP/comfy-requirements.txt" -r requirements.txt -r requirements-integration.txt > "$RUNNER_TEMP/pip-comfy.log" 2>&1; then
+            cat "$RUNNER_TEMP/pip-comfy.log"
+            message=$(tail -n 30 "$RUNNER_TEMP/pip-comfy.log" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
+            echo "::error title=ComfyUI dependencies installation failed::$message"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/pip-comfy.log"
       - name: Cache Playwright browser
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
