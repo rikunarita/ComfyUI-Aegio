@@ -147,6 +147,68 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.close()
 
+    async def test_reverse_proxy_same_origin_login_and_websocket(self) -> None:
+        public_origin = "https://comfy.example"
+        async with (await self.post_login(headers={
+            "Origin": public_origin, "Sec-Fetch-Site": "same-origin",
+        })) as response:
+            self.assertEqual(response.status, 200)
+            cookie = response.cookies["aegio_session"]
+            self.assertTrue(cookie["secure"])
+            cookie_header = f"aegio_session={cookie.value}"
+        # The backend is HTTP; emulate a browser talking to the HTTPS proxy.
+        async with self.client.ws_connect(
+            self.base + "ws", headers={"Origin": public_origin, "Cookie": cookie_header}
+        ) as ws:
+            self.assertEqual(await ws.receive_json(), {"ok": True})
+        async with self.client.post(
+            self.base + "aegio/logout", headers={"Origin": public_origin, "Cookie": cookie_header}
+        ) as response:
+            self.assertEqual(response.status, 200)
+
+    async def test_proxy_origin_binding_does_not_allow_other_origins(self) -> None:
+        async with (await self.post_login(headers={
+            "Origin": "https://comfy.example", "Sec-Fetch-Site": "same-origin",
+        })) as response:
+            self.assertEqual(response.status, 200)
+            cookie_header = f"aegio_session={response.cookies['aegio_session'].value}"
+        for origin in ("https://evil.example", "http://comfy.example"):
+            with self.assertRaises(WSServerHandshakeError) as caught:
+                await self.client.ws_connect(
+                    self.base + "ws", headers={"Origin": origin, "Cookie": cookie_header}
+                )
+            self.assertEqual(caught.exception.status, 403)
+            async with self.client.post(
+                self.base + "aegio/logout",
+                headers={"Origin": origin, "Sec-Fetch-Site": "same-site", "Cookie": cookie_header},
+            ) as response:
+                self.assertEqual(response.status, 403)
+
+    async def test_rewritten_loopback_host_is_restored_for_comfy_guard(self) -> None:
+        @web.middleware
+        async def comfy_guard(request, handler):
+            if request.headers.get("Origin") and request.host.startswith("127.0.0.1"):
+                raise web.HTTPForbidden()
+            return await handler(request)
+
+        app = web.Application(middlewares=[comfy_guard])
+        install_routes(app, AuthService(Config(username="admin", password="secret")))
+        async with TestServer(app) as server, ClientSession() as client:
+            async with client.post(
+                server.make_url("/aegio/login"),
+                json={"username": "admin", "password": "secret"},
+                headers={"Origin": "https://public.example", "Sec-Fetch-Site": "same-origin"},
+            ) as response:
+                self.assertEqual(response.status, 200)
+
+    async def test_unverified_proxy_origin_is_rejected(self) -> None:
+        async with (await self.post_login(headers={"Origin": "https://comfy.example"})) as response:
+            self.assertEqual(response.status, 403)
+        async with (await self.post_login(headers={
+            "Origin": "https://comfy.example", "Sec-Fetch-Site": "cross-site",
+        })) as response:
+            self.assertEqual(response.status, 403)
+
     async def test_rate_limit_returns_retry_after(self) -> None:
         self.service = AuthService(Config(username="admin", password="secret", rate_limit_attempts=1))
         app = web.Application()

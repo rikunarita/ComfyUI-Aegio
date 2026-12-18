@@ -97,6 +97,7 @@ class AuthService:
     def __init__(self, config: Config):
         self.config = config
         self._sessions: OrderedDict[str, float | None] = OrderedDict()
+        self._session_origins: dict[str, tuple[str, str, int]] = {}
         self._attempts: dict[str, list[float]] = {}
 
     @property
@@ -147,16 +148,26 @@ class AuthService:
             return False
         return username_ok & password_ok
 
-    def issue_session(self, now: float | None = None) -> str:
+    def issue_session(
+        self, now: float | None = None, *, origin: tuple[str, str, int] | None = None
+    ) -> str:
         now = time.time() if now is None else now
         self._prune_sessions(now)
         while len(self._sessions) >= self.config.max_sessions:
-            self._sessions.popitem(last=False)
+            old_key, _ = self._sessions.popitem(last=False)
+            self._session_origins.pop(old_key, None)
         token = secrets.token_urlsafe(32)
         self._sessions[_digest(token)] = (
             now + self.config.session_days * 86400 if self.config.session_days else None
         )
+        if origin is not None:
+            self._session_origins[_digest(token)] = origin
         return token
+
+    def session_origin(self, token: str | None) -> tuple[str, str, int] | None:
+        if not token or not self.is_valid_session(token, touch=False):
+            return None
+        return self._session_origins.get(_digest(token))
 
     def is_valid_session(self, token: str | None, *, touch: bool = True) -> bool:
         if not token:
@@ -166,7 +177,8 @@ class AuthService:
             return False
         expiry = self._sessions[key]
         if expiry is not None and expiry <= time.time():
-            self._sessions.pop(_digest(token), None)
+            self._sessions.pop(key, None)
+            self._session_origins.pop(key, None)
             return False
         if touch:
             self._sessions.move_to_end(key)
@@ -174,9 +186,12 @@ class AuthService:
 
     def revoke_session(self, token: str | None) -> None:
         if token:
-            self._sessions.pop(_digest(token), None)
+            key = _digest(token)
+            self._sessions.pop(key, None)
+            self._session_origins.pop(key, None)
 
     def _prune_sessions(self, now: float) -> None:
         expired = [key for key, expiry in self._sessions.items() if expiry is not None and expiry <= now]
         for key in expired:
             self._sessions.pop(key, None)
+            self._session_origins.pop(key, None)

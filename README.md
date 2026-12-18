@@ -87,12 +87,20 @@ Aegio automatically marks cookies secure when the request itself is HTTPS. If TL
 export COMFYUI_AEGIO_SECURE_COOKIE=true
 ```
 
-When TLS terminates at a proxy, the backend sees HTTP rather than the public HTTPS
-origin. Add the **exact public origin**, including a non-default port, explicitly:
+When TLS terminates at a proxy, modern browsers' same-origin Fetch Metadata
+allows Aegio to verify the public origin without trusting forwarded headers.
+WebSockets are bound to the origin verified at login. If the browser or proxy
+does not supply `Sec-Fetch-Site`, add the **exact public origin**, including a
+non-default port, explicitly:
 
 ```bash
 export COMFYUI_AEGIO_ALLOWED_ORIGINS='https://comfy.example.com'
 ```
+
+The proxy must forward the browser's `Origin` and `Sec-Fetch-Site` headers
+without modification and support WebSocket upgrades. Keep the backend inaccessible
+directly. For HTTPS termination, forcing `COMFYUI_AEGIO_SECURE_COOKIE=true`
+remains recommended, including for clients that omit Fetch Metadata.
 
 Enable `COMFYUI_AEGIO_TRUST_PROXY` only when your proxy overwrites `X-Forwarded-For`
 and clients cannot access the backend directly. Otherwise clients can spoof their
@@ -114,8 +122,8 @@ location / {
 }
 ```
 
-Set `COMFYUI_AEGIO_SECURE_COOKIE=true`, `COMFYUI_AEGIO_REQUIRE_AUTH=true`, and
-`COMFYUI_AEGIO_ALLOWED_ORIGINS` to the public HTTPS origin. Only enable proxy
+Set `COMFYUI_AEGIO_SECURE_COOKIE=true` and `COMFYUI_AEGIO_REQUIRE_AUTH=true`;
+set `COMFYUI_AEGIO_ALLOWED_ORIGINS` when the browser or proxy omits Fetch Metadata. Only enable proxy
 trust when `$remote_addr` is the actual client; deployments with another proxy
 in front must securely configure real-client IP handling first. Do not allow
 untrusted users to control DNS, Host headers, proxy configuration, or the origin
@@ -228,3 +236,11 @@ and verifies both API and browser authentication. It does not test GPU execution
 ## License
 
 [MIT](LICENSE) © 2026 rikunarita
+
+## Publishing
+
+The `Publish to Comfy Registry` workflow publishes on a push to `main` only
+when `project.version` in `pyproject.toml` changes. It can also be started
+manually from the Actions tab for an unpublished version. The repository's
+`REGISTRY_ACCESS_TOKEN` secret must belong to publisher `rikunarita7669`.
+Publishing a version that already exists will fail; increment the version first.

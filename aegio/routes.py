@@ -6,10 +6,12 @@ import asyncio
 import json
 import logging
 from http.cookies import CookieError, SimpleCookie
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiohttp import web
+from multidict import CIMultiDict
 
 from .auth import AuthService
 
@@ -59,18 +61,45 @@ def _origin_value(origin: str) -> tuple[str, str, int] | None:
 
 
 def _same_origin(request: web.Request, service: AuthService) -> bool:
-    if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+    fetch_site = request.headers.get("Sec-Fetch-Site", "").lower()
+    if fetch_site == "cross-site":
         return False
     origin = request.headers.get("Origin")
-    # Non-browser clients commonly omit Origin. Browser Fetch Metadata, when
-    # present, is checked above. Such clients are not a CSRF security boundary.
     if not origin:
-        return request.headers.get("Sec-Fetch-Site", "").lower() not in {"same-site", "cross-site"}
+        return fetch_site not in {"same-site", "cross-site"}
     value = _origin_value(origin)
     if value is None:
         return False
+    # Browsers control Sec-Fetch-Site and mark their own origin as same-origin
+    # before any proxy rewrites the scheme or Host. Non-browser callers can
+    # forge it, but must still know credentials or possess a valid session.
+    if fetch_site == "same-origin":
+        return True
+    # WebSocket handshakes do not consistently carry Fetch Metadata. Bind them
+    # to the origin verified at login, not untrusted proxy forwarding headers.
+    if value == service.session_origin(_session_token(request, service)):
+        return True
     allowed = {_origin_value(item) for item in service.config.allowed_origins}
     return value == _origin_value(f"{request.scheme}://{request.host}") or value in allowed
+
+
+def _proxy_public_host(request: web.Request, service: AuthService) -> str | None:
+    """Restore a verified public Host for ComfyUI's loopback-only origin guard."""
+    origin = request.headers.get("Origin")
+    value = _origin_value(origin) if origin else None
+    if value is None:
+        return None
+    try:
+        host = urlsplit("//" + request.host).hostname
+        is_loopback = host == "localhost" or bool(host and ip_address(host).is_loopback)
+    except ValueError:
+        return None
+    if not is_loopback:
+        return None
+    if (request.headers.get("Sec-Fetch-Site", "").lower() == "same-origin"
+            or value == service.session_origin(_session_token(request, service))):
+        return urlsplit(origin).netloc
+    return None
 
 
 def _security_headers(response: web.StreamResponse) -> None:
@@ -131,6 +160,12 @@ def make_middleware(service: AuthService):
         is_public = request.path in PUBLIC_PATHS or request.path.startswith(PUBLIC_PREFIXES)
         if not is_public and not _authenticated(request, service):
             return _unauthorized(request)
+
+        public_host = _proxy_public_host(request, service)
+        if public_host:
+            headers = CIMultiDict(request.headers)
+            headers["Host"] = public_host
+            request = request.clone(headers=headers)
 
         try:
             response = await handler(request)
@@ -228,7 +263,8 @@ async def handle_login_submit(request: web.Request) -> web.Response:
         )
 
     service.clear_attempts(key)
-    token = service.issue_session()
+    origin = request.headers.get("Origin")
+    token = service.issue_session(origin=_origin_value(origin) if origin else None)
     response = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
     response.set_cookie(
         service.config.cookie_name,
@@ -238,7 +274,10 @@ async def handle_login_submit(request: web.Request) -> web.Response:
         max_age=(service.config.session_days * 86400 if service.config.session_days
                  else 10 * 365 * 86400),
         httponly=True,
-        secure=service.config.secure_cookie or request.secure,
+        secure=(service.config.secure_cookie or request.secure or (
+            request.headers.get("Sec-Fetch-Site", "").lower() == "same-origin"
+            and bool(origin and _origin_value(origin) and _origin_value(origin)[0] == "https")
+        )),
         samesite="Strict",
         path="/",
     )
