@@ -136,7 +136,10 @@ check and is not a general CORS policy.
 2. Credentials are compared against `COMFYUI_USERNAME` and `COMFYUI_PASSWORD`.
 3. A successful login creates a random server-side session and sets an HTTP-only cookie.
 4. Later visits skip the login screen while the session remains valid.
-5. The small sign-out control in the bottom-right corner revokes the session and clears the cookie.
+5. The small sign-out control in the bottom-right corner revokes the session
+   for the current browser only and clears its cookie. Sessions created by
+   other browsers or devices remain valid until they expire, are evicted,
+   or ComfyUI restarts.
 
 By default server sessions have **no time-based expiry**, preserving continuous use.
 Set `COMFYUI_AEGIO_SESSION_DAYS` to a positive number to enable an absolute
@@ -151,7 +154,13 @@ deployments need shared state or sticky routing, and per-process rate limiting i
 not a global brute-force defense. Use an additional proxy-level limiter. Existing
 WebSockets are closed on logout; expiry and eviction are checked approximately
 once per second. Non-browser API clients may omit `Origin`; do not treat this
-compatibility behavior as a substitute for network access controls.
+compatibility behavior as a substitute for network access controls. The
+`Origin`/`Sec-Fetch-Site` checks are a browser CSRF defense: a non-browser
+caller controls both `Host` and `Origin`, so authentication (credentials
+and the session cookie) — not the origin check — is what protects
+non-browser requests. Allowed origins are normalized on startup (a trailing
+`/` and a default port are dropped); entries with a path, userinfo, or an
+invalid port are ignored with a warning. The login form requires JavaScript.
 
 `COMFYUI_AEGIO_REQUIRE_AUTH=true` protects against missing credentials only when
 Aegio itself loads successfully. ComfyUI may continue if a custom node fails to

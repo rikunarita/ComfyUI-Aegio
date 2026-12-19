@@ -10,7 +10,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from aiohttp import web
+from aiohttp import ClientPayloadError, web
 from multidict import CIMultiDict
 
 from .auth import AuthService
@@ -48,16 +48,63 @@ def _authenticated(request: web.Request, service: AuthService) -> bool:
 
 
 def _origin_value(origin: str) -> tuple[str, str, int] | None:
+    # Reject any whitespace/control characters outright (urlsplit strips
+    # leading C0 controls, which must not turn an invalid Origin into a
+    # valid one) and reject port 0, which previously collapsed onto the
+    # default port via ``parsed.port or default``.
+    if not origin or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in origin):
+        return None
     try:
         parsed = urlsplit(origin)
+        port = parsed.port  # raises ValueError for out-of-range/non-numeric ports
         if (parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname
                 or parsed.username is not None or parsed.password is not None
-                or parsed.path or parsed.query or parsed.fragment):
+                or parsed.path or parsed.query or parsed.fragment
+                or port == 0
+                or any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "%" for ch in parsed.hostname)):
             return None
-        scheme = parsed.scheme.lower()
-        return scheme, parsed.hostname.lower(), parsed.port or (443 if scheme == "https" else 80)
     except ValueError:
         return None
+    scheme = parsed.scheme.lower()
+    return scheme, parsed.hostname.lower(), port if port is not None else (443 if scheme == "https" else 80)
+
+
+def _allowed_origin_values(service: AuthService) -> set[tuple[str, str, int] | None]:
+    # Normalize defensively here as well: a directly constructed Config may
+    # carry entries such as "https://comfy.example/" that get_config()
+    # would have normalized, but which previously parsed to None and
+    # therefore never matched.
+    values: set[tuple[str, str, int] | None] = set()
+    for item in service.config.allowed_origins:
+        values.add(_origin_value(item.rstrip("/")))
+    return values
+
+
+def _cookie_secure(request: web.Request, service: AuthService, origin: str | None = None) -> bool:
+    """Whether the session cookie must be flagged Secure for this request.
+
+    Shared by login (issuing) and logout (deleting) so the deletion
+    matches the original cookie's Secure flag instead of silently
+    dropping it via del_cookie().
+    """
+    if service.config.secure_cookie or request.secure:
+        return True
+    header_origin = origin if origin is not None else request.headers.get("Origin")
+    parsed = _origin_value(header_origin) if header_origin else None
+    return (
+        request.headers.get("Sec-Fetch-Site", "").lower() == "same-origin"
+        and parsed is not None
+        and parsed[0] == "https"
+    )
+
+
+def _is_loopback_remote(remote: str | None) -> bool:
+    if not remote:
+        return False
+    try:
+        return ip_address(remote).is_loopback
+    except ValueError:
+        return False
 
 
 def _same_origin(request: web.Request, service: AuthService) -> bool:
@@ -79,7 +126,12 @@ def _same_origin(request: web.Request, service: AuthService) -> bool:
     # to the origin verified at login, not untrusted proxy forwarding headers.
     if value == service.session_origin(_session_token(request, service)):
         return True
-    allowed = {_origin_value(item) for item in service.config.allowed_origins}
+    # Note: for non-browser callers, Origin and Host are both supplied by
+    # the caller, so this host comparison is a browser CSRF defense only.
+    # Authentication itself (session cookie / credentials) is checked
+    # separately; non-browser clients should omit Origin or rely on
+    # allowed_origins / session binding.
+    allowed = _allowed_origin_values(service)
     return value == _origin_value(f"{request.scheme}://{request.host}") or value in allowed
 
 
@@ -96,8 +148,16 @@ def _proxy_public_host(request: web.Request, service: AuthService) -> str | None
         return None
     if not is_loopback:
         return None
+    if value in _allowed_origin_values(service) or value == service.session_origin(
+        _session_token(request, service)
+    ):
+        return urlsplit(origin).netloc
+    # The Fetch-Metadata-only branch is trusted only from a loopback peer:
+    # that is the same-host reverse-proxy deployment where the backend
+    # is bound to loopback. A remote client can forge Sec-Fetch-Site,
+    # so it must not be able to rewrite Host to an arbitrary Origin.
     if (request.headers.get("Sec-Fetch-Site", "").lower() == "same-origin"
-            or value == service.session_origin(_session_token(request, service))):
+            and _is_loopback_remote(request.remote)):
         return urlsplit(origin).netloc
     return None
 
@@ -141,13 +201,30 @@ def _unauthorized(request: web.Request) -> web.Response:
     return response
 
 
+def _finalize_response(request: web.Request, response: web.StreamResponse) -> None:
+    _security_headers(response)
+    # Static login assets are public but should be revalidated, not
+    # heuristically cached forever: ETag/Last-Modified make that cheap,
+    # and no-cache guarantees fixes to the JS/CSS are actually picked up.
+    if request.path.startswith("/aegio/assets/") and response.status == 200:
+        response.headers.setdefault("Cache-Control", "no-cache")
+
+
 def make_middleware(service: AuthService):
     @web.middleware
     async def aegio_gate(request: web.Request, handler):
         if not service.configured:
             if service.config.require_auth and request.path != "/aegio/health":
-                raise web.HTTPServiceUnavailable(text="Authentication is not configured")
-            return await handler(request)
+                error = web.HTTPServiceUnavailable(text="Authentication is not configured")
+                _security_headers(error)
+                raise error
+            try:
+                response = await handler(request)
+            except web.HTTPException as error:
+                _security_headers(error)
+                raise
+            _finalize_response(request, response)
+            return response
 
         is_websocket = request.headers.get("Upgrade", "").lower() == "websocket"
         needs_origin_check = (
@@ -172,8 +249,11 @@ def make_middleware(service: AuthService):
         except web.HTTPException as error:
             _security_headers(error)
             raise
-        _security_headers(response)
-        if isinstance(response, web.WebSocketResponse):
+        _finalize_response(request, response)
+        if isinstance(response, web.WebSocketResponse) and response.closed:
+            # Only forget closed sockets. A handler that prepares the
+            # socket and returns while it is still open must remain in
+            # SOCKETS, otherwise logout/expiry can no longer close it.
             request.app[SOCKETS].pop(response, None)
         return response
 
@@ -209,8 +289,13 @@ async def handle_session(request: web.Request) -> web.Response:
 
 async def handle_health(request: web.Request) -> web.Response:
     service: AuthService = request.app[AUTH_SERVICE]
-    return web.json_response({"ok": service.configured or not service.config.require_auth,
-                              "configured": service.configured})
+    response = web.json_response(
+        {"ok": service.configured or not service.config.require_auth,
+         "configured": service.configured},
+        headers={"Cache-Control": "no-store"},
+    )
+    _security_headers(response)
+    return response
 
 
 async def handle_login_submit(request: web.Request) -> web.Response:
@@ -232,10 +317,16 @@ async def handle_login_submit(request: web.Request) -> web.Response:
 
     # Do not buffer an unbounded body before applying the login-specific limit.
     body = bytearray()
-    async for chunk in request.content.iter_chunked(4096):
-        body.extend(chunk)
-        if len(body) > 32768:
-            raise web.HTTPRequestEntityTooLarge(max_size=32768, actual_size=len(body))
+    try:
+        async for chunk in request.content.iter_chunked(4096):
+            body.extend(chunk)
+            if len(body) > 32768:
+                raise web.HTTPRequestEntityTooLarge(max_size=32768, actual_size=len(body))
+    except web.HTTPException:
+        raise
+    except (ClientPayloadError, ConnectionResetError):
+        # Client disconnected mid-body: a client error, not a 500.
+        raise web.HTTPBadRequest(text="Invalid request") from None
     try:
         payload = json.loads(body.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
@@ -274,10 +365,7 @@ async def handle_login_submit(request: web.Request) -> web.Response:
         max_age=(service.config.session_days * 86400 if service.config.session_days
                  else 10 * 365 * 86400),
         httponly=True,
-        secure=(service.config.secure_cookie or request.secure or (
-            request.headers.get("Sec-Fetch-Site", "").lower() == "same-origin"
-            and bool(origin and _origin_value(origin) and _origin_value(origin)[0] == "https")
-        )),
+        secure=_cookie_secure(request, service, origin),
         samesite="Strict",
         path="/",
     )
@@ -291,14 +379,34 @@ async def handle_logout(request: web.Request) -> web.Response:
     token = _session_token(request, service)
     service.revoke_session(token)
     sockets = request.app[SOCKETS]
-    await asyncio.gather(*(ws.close(code=1008, message=b"Session revoked")
-                           for ws, owner in list(sockets.items()) if owner == token))
+    # One failing close must not prevent the others from being closed.
+    await asyncio.gather(
+        *(ws.close(code=1008, message=b"Session revoked")
+          for ws, owner in list(sockets.items()) if owner == token),
+        return_exceptions=True,
+    )
     response = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
-    response.del_cookie(service.config.cookie_name, path="/")
+    # del_cookie() drops HttpOnly/SameSite/Secure. Delete with the same
+    # attributes the cookie was issued with, so a Secure cookie is
+    # actually cleared in HTTPS deployments.
+    response.set_cookie(
+        service.config.cookie_name,
+        "",
+        max_age=0,
+        httponly=True,
+        secure=_cookie_secure(request, service),
+        samesite="Strict",
+        path="/",
+    )
     return response
 
 
 def install_routes(app: web.Application, service: AuthService) -> None:
+    if app.get(AUTH_SERVICE) is not None:
+        # Idempotent: a second install would duplicate middlewares,
+        # reset the socket registry and append duplicate cleanup tasks.
+        log.warning("Aegio routes already installed; skipping duplicate install")
+        return
     app[AUTH_SERVICE] = service
     app[SOCKETS] = {}
     app.middlewares.insert(0, make_middleware(service))
@@ -315,17 +423,27 @@ def install_routes(app: web.Application, service: AuthService) -> None:
             while True:
                 await asyncio.sleep(1)
                 for ws, token in list(app[SOCKETS].items()):
-                    if ws.closed:
-                        app[SOCKETS].pop(ws, None)
-                    elif not service.is_valid_session(token, touch=False):
-                        await ws.close(code=1008, message=b"Session expired")
+                    try:
+                        if ws.closed:
+                            app[SOCKETS].pop(ws, None)
+                        elif not service.is_valid_session(token, touch=False):
+                            await ws.close(code=1008, message=b"Session expired")
+                            app[SOCKETS].pop(ws, None)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # One broken socket must not kill the watcher
+                        # for every other connection.
+                        log.exception("Aegio socket watcher failed for a socket")
                         app[SOCKETS].pop(ws, None)
 
         task = asyncio.create_task(watch())
         yield
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await asyncio.gather(*(ws.close() for ws in list(app[SOCKETS])))
+        await asyncio.gather(
+            *(ws.close() for ws in list(app[SOCKETS])), return_exceptions=True
+        )
         app[SOCKETS].clear()
 
     app.on_response_prepare.append(track_socket)

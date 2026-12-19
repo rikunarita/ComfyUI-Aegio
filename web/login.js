@@ -261,7 +261,11 @@
   const render = () => {
     cancelAnimationFrame(frame);
     resize();
-    draw(8000);
+    // Use the real clock, not a fixed 8000ms: requestAnimationFrame
+    // passes performance.now(), so a fixed seed made the animation
+    // jump backwards on the first frame and on every render().
+    // Reduced motion still pins the shader time to 8.0 inside draw().
+    draw(performance.now());
   };
 
   window.addEventListener("resize", render, { passive: true });
@@ -274,6 +278,6 @@
   });
   reducedMotion.addEventListener?.("change", render);
   resize();
-  draw(8000);
+  draw(performance.now());
   canvas.classList.add("is-ready");
 })();

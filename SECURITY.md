@@ -28,6 +28,8 @@ The latest released version receives security fixes.
 - Sessions have no server-side expiry by default. Set
   `COMFYUI_AEGIO_SESSION_DAYS` to a positive number if expiry is required.
   A stolen cookie remains usable until logout, restart, eviction, or expiry.
+  Sign-out revokes only the presenting browser's session; other devices
+  keep their sessions until expiry, eviction, or a restart.
 - Sessions and login throttling are per process; apply a separate global limiter
   and avoid unsynchronized multi-process deployments.
 - Use a strong, unique password and rotate it if exposed.
