@@ -84,6 +84,55 @@ class AuthServiceTests(unittest.TestCase):
         trusted = AuthService(Config(username="u", password="p", trust_proxy=True))
         self.assertEqual(trusted.client_key("127.0.0.1", "1.2.3.4, 127.0.0.1"), "1.2.3.4")
 
+    def test_allowed_origins_are_normalized(self) -> None:
+        config = get_config(
+            {
+                "COMFYUI_AEGIO_ALLOWED_ORIGINS": (
+                    "https://comfy.example/, HTTPS://EXAMPLE.COM:443, "
+                    "https://path.example/evil, https://user@bad.example, "
+                    "http://port-zero.example:0, http://ok.example:8080"
+                )
+            }
+        )
+        self.assertEqual(
+            config.allowed_origins,
+            frozenset({"https://comfy.example", "https://example.com", "http://ok.example:8080"}),
+        )
+
+    def test_config_rejects_invalid_bounds(self) -> None:
+        for kwargs in (
+            {"max_sessions": 0},
+            {"rate_limit_attempts": 0},
+            {"rate_limit_window": 0},
+            {"session_days": -1},
+            {"session_days": 366},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    Config(username="u", password="p", **kwargs)
+
+    def test_session_expiry_uses_injected_now(self) -> None:
+        service = AuthService(Config(username="u", password="p", session_days=1))
+        token = service.issue_session(now=1000)
+        self.assertTrue(service.is_valid_session(token, now=1000 + 3600))
+        self.assertFalse(service.is_valid_session(token, now=1000 + 86400 + 1))
+
+    def test_record_attempt_evicts_expired_bucket_before_rate_limited_one(self) -> None:
+        service = AuthService(
+            Config(username="u", password="p", rate_limit_attempts=1, rate_limit_window=300)
+        )
+        service.record_attempt("victim", now=1000)
+        for index in range(9999):
+            service.record_attempt(f"stale-{index}", now=0)
+        service.record_attempt("newcomer", now=1000)
+        self.assertIn("victim", service._attempts)
+        self.assertLessEqual(len(service._attempts), 10000)
+
+    def test_non_string_session_token_is_rejected(self) -> None:
+        self.assertFalse(self.service.is_valid_session(b"not-a-string"))  # type: ignore[arg-type]
+        self.service.revoke_session(b"not-a-string")  # type: ignore[arg-type]
+        self.assertIsNone(self.service.session_origin(123))  # type: ignore[arg-type]
+
     def test_environment_parsing_and_bounds(self) -> None:
         config = get_config(
             {

@@ -104,9 +104,12 @@ app.registerExtension({
     fetch("/aegio/session", { credentials: "same-origin", cache: "no-store" })
       .then((response) => response.ok ? response.json() : null)
       .then((session) => {
-        if (!session?.configured) return;
-        if (document.body) mountSignOut();
-        else requestAnimationFrame(mountSignOut);
+        if (!session?.configured || !session.authenticated) return;
+        const tryMount = () => {
+          if (document.body) mountSignOut();
+          else requestAnimationFrame(tryMount);
+        };
+        tryMount();
       })
       .catch(() => {});
   },

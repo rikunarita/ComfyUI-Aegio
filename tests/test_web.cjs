@@ -5,6 +5,8 @@ const test = require('node:test');
 
 function harness(fetchImpl) {
   const redirects = [];
+  const appends = [];
+  let setup;
   let click;
   const button = {
     setAttribute() {}, addEventListener(_, handler) { click = handler; }, disabled: false,
@@ -13,7 +15,7 @@ function harness(fetchImpl) {
   const document = {
     getElementById: () => null,
     createElement: (tag) => tag === 'button' ? button : tag === 'div' ? host : {},
-    body: { append() {} },
+    body: { append: (node) => appends.push(node) },
   };
   const location = {
     href: 'https://comfy.example/', origin: 'https://comfy.example', pathname: '/',
@@ -21,10 +23,15 @@ function harness(fetchImpl) {
   };
   const alerts = [];
   const window = { fetch: fetchImpl, location, alert: (message) => alerts.push(message) };
-  const context = vm.createContext({ window, document, URL, fetch: (...args) => window.fetch(...args), app: { registerExtension() {} } });
+  const context = vm.createContext({
+    window, document, URL,
+    requestAnimationFrame: (callback) => callback(),
+    fetch: (...args) => window.fetch(...args),
+    app: { registerExtension: (extension) => { setup = extension.setup; } },
+  });
   const source = fs.readFileSync('web/aegio.js', 'utf8').replace(/^import .*?;\s*/, '');
   vm.runInContext(source + '\nglobalThis.startWatch = watchForExpiredSession; globalThis.mount = mountSignOut;', context);
-  return { context, window, redirects, alerts, button, click: () => click() };
+  return { context, window, redirects, alerts, appends, button, click: () => click(), setup: () => setup() };
 }
 
 test('unrelated 401 does not redirect; expired Aegio session does', async () => {
@@ -52,6 +59,22 @@ test('logout error keeps user on page and permits retry', async () => {
   assert.equal(h.button.disabled, false);
   assert.equal(h.redirects.length, 0);
   assert.equal(h.alerts.length, 1);
+});
+
+test('setup only mounts sign-out for an authenticated session', async () => {
+  const unauthenticated = harness(async () => ({
+    ok: true, json: async () => ({ configured: true, authenticated: false }),
+  }));
+  unauthenticated.setup();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(unauthenticated.appends.length, 0);
+
+  const authenticated = harness(async () => ({
+    ok: true, json: async () => ({ configured: true, authenticated: true }),
+  }));
+  authenticated.setup();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(authenticated.appends.length, 1);
 });
 
 test('successful logout redirects', async () => {

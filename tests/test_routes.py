@@ -5,9 +5,10 @@ import unittest
 
 from aiohttp import ClientSession, CookieJar, WSMsgType, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
+from multidict import CIMultiDict
 
 from aegio.auth import AuthService, Config
-from aegio.routes import install_routes
+from aegio.routes import SOCKETS, _origin_value, _proxy_public_host, install_routes
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
@@ -356,6 +357,113 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 service._sessions[next(iter(service._sessions))] = 0
                 message = await asyncio.wait_for(ws.receive(), timeout=3)
                 self.assertIn(message.type, {WSMsgType.CLOSE, WSMsgType.CLOSED})
+
+    async def test_allowed_origin_with_trailing_slash_is_accepted(self) -> None:
+        service = AuthService(
+            Config(
+                username="admin",
+                password="secret",
+                allowed_origins=frozenset({"https://comfy.example/"}),
+            )
+        )
+        app = web.Application()
+        install_routes(app, service)
+        async with TestServer(app) as server, ClientSession() as client:
+            async with client.post(
+                server.make_url("/aegio/login"),
+                json={"username": "admin", "password": "secret"},
+                headers={"Origin": "https://comfy.example"},
+            ) as response:
+                self.assertEqual(response.status, 200)
+                await response.read()
+
+    async def test_logout_cookie_deletion_matches_issuing_attributes(self) -> None:
+        async with self.client.post(
+            self.base + "aegio/login",
+            json={"username": "admin", "password": "secret"},
+        ) as response:
+            self.assertEqual(response.status, 200)
+            await response.read()
+        async with self.client.post(
+            self.base + "aegio/logout",
+            headers={"Origin": "https://public.example", "Sec-Fetch-Site": "same-origin"},
+        ) as response:
+            self.assertEqual(response.status, 200)
+            raw = response.headers.get("Set-Cookie", "")
+            await response.read()
+        self.assertEqual(response.cookies["aegio_session"]["max-age"], "0")
+        self.assertIn("HttpOnly", raw)
+        self.assertIn("SameSite=Strict", raw)
+        self.assertIn("Secure", raw)
+
+    async def test_socket_returning_immediately_is_still_tracked_and_closed(self) -> None:
+        service = AuthService(Config(username="u", password="p"))
+        app = web.Application()
+        install_routes(app, service)
+
+        async def socket(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.send_json({"ok": True})
+            return ws
+
+        app.router.add_get("/ws", socket)
+        async with TestServer(app) as server:
+            base = str(server.make_url("/"))
+            async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as client:
+                async with client.post(
+                    base + "aegio/login", json={"username": "u", "password": "p"}
+                ) as response:
+                    self.assertEqual(response.status, 200)
+                    await response.read()
+                async with client.ws_connect(base + "ws") as ws:
+                    self.assertEqual(len(app[SOCKETS]), 1)
+                    await ws.receive_json()
+                    async with client.post(base + "aegio/logout") as response:
+                        self.assertEqual(response.status, 200)
+                        await response.read()
+                    message = await asyncio.wait_for(ws.receive(), timeout=3)
+                    self.assertIn(message.type, {WSMsgType.CLOSE, WSMsgType.CLOSED})
+
+    async def test_unconfigured_health_has_security_headers(self) -> None:
+        app = web.Application()
+        install_routes(app, AuthService(Config(username=None, password=None, require_auth=True)))
+        async with TestServer(app) as server, ClientSession() as client:
+            async with client.get(server.make_url("/aegio/health")) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+                await response.read()
+
+    async def test_static_assets_are_no_cache(self) -> None:
+        response = await self.client.get(self.base + "aegio/assets/login.css")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        await response.read()
+
+    async def test_install_routes_is_idempotent(self) -> None:
+        app = web.Application()
+        service = AuthService(Config(username="u", password="p"))
+        install_routes(app, service)
+        install_routes(app, service)
+        self.assertEqual(len(app.middlewares), 1)
+
+    def test_origin_value_rejects_port_zero_and_whitespace(self) -> None:
+        self.assertIsNone(_origin_value("http://example.com:0"))
+        self.assertIsNone(_origin_value(" http://example.com"))
+        self.assertIsNone(_origin_value("http://example.com "))
+        self.assertEqual(_origin_value("http://example.com"), ("http", "example.com", 80))
+
+    def test_proxy_host_not_restored_for_forged_fetch_site_from_remote_peer(self) -> None:
+        service = AuthService(Config(username="admin", password="secret"))
+
+        class FakeRequest:
+            headers = CIMultiDict(
+                {"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}
+            )
+            host = "127.0.0.1:8188"
+            remote = "203.0.113.9"
+
+        self.assertIsNone(_proxy_public_host(FakeRequest(), service))
 
     async def test_security_headers_are_added(self) -> None:
         response = await self.client.get(self.base + "aegio/health")
